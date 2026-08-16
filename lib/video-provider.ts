@@ -1,17 +1,24 @@
 /**
  * Video generation provider.
  *
- * This is intentionally abstracted behind one function so you can swap the
- * mock implementation for a real text-to-video API (Luma Dream Machine,
- * Runway Gen-3, Google Veo, Pika, etc.) without touching any UI or route code.
- *
  * MOCK MODE (default): returns a royalty-free sample clip after a short
- * simulated render delay, so the whole product — auth, plan limits, billing,
- * history — works end to end with zero external API keys.
+ * simulated render delay — works with zero external API keys.
  *
- * TO GO LIVE: implement `generateWithRealProvider` below using your chosen
- * vendor's API, then flip VIDEO_PROVIDER=live in your environment variables.
+ * LIVE MODE: calls Hugging Face's Inference API using an open text-to-video
+ * model. This is a genuinely free way to generate real (if slower, lower
+ * quality) AI video — no credit card required to start. Hugging Face
+ * returns the raw video file rather than a link, so the result is uploaded
+ * to Supabase Storage and a public URL is returned instead.
+ *
+ * Notes on the free Hugging Face route, so expectations are set correctly:
+ *  - Free-tier requests can queue for anywhere from ~10 seconds to a few
+ *    minutes, especially the first call after the model has been idle.
+ *  - Output quality/length is well below paid providers like Veo or Runway.
+ *  - If you outgrow this, swap the vendor call in
+ *    generateWithRealProvider — nothing else in the app needs to change.
  */
+
+import { createAdminClient } from "@/lib/supabase/server";
 
 export interface GenerateVideoInput {
   prompt: string;
@@ -32,8 +39,6 @@ const SAMPLE_CLIPS = [
 async function generateWithMockProvider(
   input: GenerateVideoInput
 ): Promise<GenerateVideoResult> {
-  // Simulate render time proportional to requested duration, capped so the
-  // demo stays responsive.
   const delayMs = Math.min(4000, 800 + input.durationSeconds * 15);
   await new Promise((resolve) => setTimeout(resolve, delayMs));
 
@@ -46,33 +51,82 @@ async function generateWithMockProvider(
   };
 }
 
-/**
- * Example real-provider stub (Luma Dream Machine shown as illustration).
- * Fill in with the vendor's actual request/poll/download flow, then
- * set VIDEO_PROVIDER=live to activate it.
- */
+// Hugging Face's serverless Inference API for a small, freely-hosted
+// text-to-video model. Swap this model id if you find one you prefer.
+const HF_MODEL = "damo-vilab/text-to-video-ms-1.7b";
+const HF_URL = `https://api-inference.huggingface.co/models/${HF_MODEL}`;
+
 async function generateWithRealProvider(
   input: GenerateVideoInput
 ): Promise<GenerateVideoResult> {
   const apiKey = process.env.VIDEO_API_KEY;
   if (!apiKey) {
-    throw new Error(
-      "VIDEO_API_KEY is not set. Add your provider's API key to .env.local."
-    );
+    throw new Error("VIDEO_API_KEY is not set. Add your Hugging Face token to Vercel.");
   }
 
-  // --- Replace this block with your provider's real API calls ---
-  // const createRes = await fetch("https://api.yourprovider.com/v1/generations", {
-  //   method: "POST",
-  //   headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
-  //   body: JSON.stringify({ prompt: input.prompt, duration: input.durationSeconds }),
-  // });
-  // const { id } = await createRes.json();
-  // // poll until complete, then return the final asset URLs:
-  // return { videoUrl: "...", thumbnailUrl: "..." };
-  // -----------------------------------------------------------
+  // Hugging Face's free model only understands a short scene description,
+  // not a target duration — the duration picker still enforces plan limits,
+  // it just doesn't change this particular model's output length.
+  let response = await fetch(HF_URL, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ inputs: input.prompt }),
+  });
 
-  throw new Error("Real video provider is not implemented yet — see lib/video-provider.ts");
+  // Free-tier models "cold start" — HF returns 503 with an estimated load
+  // time while it spins the model up. Wait and retry a few times.
+  let attempts = 0;
+  while (response.status === 503 && attempts < 6) {
+    const body = await response.json().catch(() => ({}));
+    const waitSeconds = Math.min(body?.estimated_time ?? 15, 30);
+    await new Promise((resolve) => setTimeout(resolve, waitSeconds * 1000));
+    response = await fetch(HF_URL, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ inputs: input.prompt }),
+    });
+    attempts++;
+  }
+
+  if (!response.ok) {
+    const errText = await response.text().catch(() => "");
+    throw new Error(`Hugging Face request failed (${response.status}): ${errText.slice(0, 200)}`);
+  }
+
+  const contentType = response.headers.get("content-type") ?? "video/mp4";
+  const arrayBuffer = await response.arrayBuffer();
+
+  // Upload the returned video into Supabase Storage so we have a stable,
+  // shareable URL to save on the video row (Hugging Face doesn't host it
+  // for you).
+  const supabase = createAdminClient();
+  const fileName = `${crypto.randomUUID()}.mp4`;
+
+  const { error: uploadError } = await supabase.storage
+    .from("videos")
+    .upload(fileName, Buffer.from(arrayBuffer), {
+      contentType,
+      upsert: false,
+    });
+
+  if (uploadError) {
+    throw new Error(`Could not store generated video: ${uploadError.message}`);
+  }
+
+  const { data: publicUrlData } = supabase.storage.from("videos").getPublicUrl(fileName);
+
+  return {
+    videoUrl: publicUrlData.publicUrl,
+    thumbnailUrl: `https://picsum.photos/seed/${encodeURIComponent(
+      input.prompt.slice(0, 24)
+    )}/640/360`,
+  };
 }
 
 export async function generateVideo(
